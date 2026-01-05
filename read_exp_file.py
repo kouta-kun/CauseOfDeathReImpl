@@ -28,24 +28,33 @@ def read_string(input_file: typing.BinaryIO):
     return out_string.decode('utf-8')
 
 class CSKiwiEngine:
+    mem_address_upper: list[int]
     value_buffer: list[int]
     opcode_buffer: bytearray
     value_count: int
     pc: int
     upper_limit: int
     upper_limit2: int
-    field17_0x32: int
-    field22_0x38: int
+    syscallId: int
+    request_syscall: int
+
+    syscall_indexer: int #0x32
+    syscallParameter: int #0x36
+    field_0x38: int
 
     def __init__(self, value_buffer: list[int], opcode_buffer: bytearray,
                  value_count: int,
-                 upper_limit: int, upper_limit2: int):
-        self.value_buffer = value_buffer
+                 upper_limit: int, upper_limit2: int, short_count: int):
+        self.mem_address_upper = value_buffer
+        self.value_buffer = [0] * short_count
+        self.short_count = short_count
         self.opcode_buffer = opcode_buffer
         self.value_count = value_count
         self.pc = 0
         self.upper_limit = upper_limit
         self.upper_limit2 = upper_limit2
+        self.syscall_indexer = 0
+        self.lower_limit = 0x7ff5 - short_count
 
     def execute(self, steps_to_execute: int):
         steps_to_execute = (
@@ -63,14 +72,35 @@ class CSKiwiEngine:
                 pc = (pc - self.upper_limit2) << 1
                 buffer = self.opcode_buffer
             arg = short_le_from_bytes(buffer[pc:pc+2])
+            self.request_syscall = 2
+            if 0 < self.syscall_indexer:
+                syscall_indexer_ptr_in_mem = self.syscall_indexer - 1
+            else:
+                syscall_indexer_ptr_in_mem = self.syscall_indexer
+            print(self.syscall_indexer)
+            syscall_indexer_in_mem = self.value_buffer[syscall_indexer_ptr_in_mem]
             match (opcode-1):
-                case 0:
-                    self.field22_0x38 = arg
                 case 2:
-                    self.field17_0x32 = self.field17_0x32 - 1
+                    arg = self.value_buffer[self.syscall_indexer - 1]
+                    self.syscall_indexer = self.syscall_indexer - 1
+                    self.field_0x38 = arg
+                case 0x19:
+                    self.value_buffer[syscall_indexer_ptr_in_mem] = arg
+                    self.syscall_indexer += 1
+                case 0x1e:
+                    self.syscallParameter = arg & 0xff
+                    arg = arg >> 8
+                    self.syscallId = arg
+                    self.request_syscall = 1
+                    self.pc = self.pc + 1
+                    return 0
+                case 0x2c:
+                    if syscall_indexer_in_mem == 0:
+                        self.pc = self.pc + arg - 1
                 case x:
-                    print('unimplemented opcode:',x)
-
+                    print('unimplemented opcode:',hex(x))
+            self.pc += 1
+        return 1
 
 
 
@@ -78,21 +108,95 @@ class SHSScript(CSKiwiEngine):
     is_loading: bool
     is_waiting_for_ui_or_syscall: bool
     field_0x85: int
-    request_syscall: int
 
     def __init__(self, value_buffer: list[int], opcode_buffer: bytearray,
                  value_count: int, upper_limit: int, upper_limit2: int):
-        super().__init__(value_buffer, opcode_buffer, value_count, upper_limit, upper_limit2)
+        super().__init__(value_buffer, opcode_buffer, value_count, upper_limit, upper_limit2, 0x400)
         self.is_loading = False
         self.is_waiting_for_ui_or_syscall = False
         self.field_0x85 = 0
         self.request_syscall = 0
+        self.syscallParameter = 0xffff
 
     def executeWithSyscalls(self):
-        if not self.is_loading:
-            if (not self.is_waiting_for_ui_or_syscall) and (self.field_0x85 == 0):
-                while self.request_syscall != 1:
-                    self.execute(-1)
+        while (not self.is_waiting_for_ui_or_syscall) and (self.field_0x85 == 0) and (self.is_loading == False):
+            while self.request_syscall != 1:
+                if self.execute(-1) != 0:
+                    return True
+            self.syscall(self.syscallId)
+
+    def syscall(self, syscall_id, *args):
+        retval = 0x80000000
+        if syscall_id == 0x5a:
+            index = (self.syscall_indexer + 1) - self.syscallParameter
+            if self.value_buffer[
+                index
+            ] != -1:
+                stack_string = self.get_string_from_stack_with_name_replacement(2)
+                print('[SCHEDULE_CAPTION]',stack_string)
+        else:
+            raise NotImplementedError(
+                f'Unimplemented syscall: {hex(syscall_id)}'
+            )
+        if self.is_waiting_for_ui_or_syscall == False or retval != 0x80000000:
+            self.syscallParameter = retval
+            self.syscall_indexer = self.syscall_indexer - self.syscallParameter
+            self.is_waiting_for_ui_or_syscall = False
+            self.field_0x85 = 0
+            self.request_syscall = 2
+        return retval
+
+    def get_string_from_stack_with_name_replacement(self, index):
+        stack_string = self.get_string_from_stack(index)
+        return stack_string
+
+    def get_string_from_stack(self, index):
+        idx = (index + self.syscall_indexer - 1) - self.syscallParameter
+        rmem_indexer = self.value_buffer[idx]
+        print('attempting to index:', rmem_indexer)
+        if 0x7ff4 < rmem_indexer:
+            raise ValueError('unimplemented memory access')
+        return self.read_buffer_string(rmem_indexer)
+
+    def deref_pointer(self, index):
+        sub_ptr = index
+        if sub_ptr < self.lower_limit:
+            if sub_ptr < self.upper_limit:
+                sub_ptr <<= 1
+                address_ptr = self.value_buffer
+            else:
+                sub_ptr = (sub_ptr - self.upper_limit)
+                address_ptr = self.mem_address_upper
+        else:
+            sub_ptr = (sub_ptr - self.lower_limit)
+            address_ptr = self.value_buffer
+        return address_ptr[sub_ptr]
+
+    def get_string_length(self, index):
+        i = 0
+        while True:
+            val = self.deref_pointer(index)
+            if val < 0x100:
+                return i
+            if (val & 0xff) == 0: break
+            index += 1
+            i += 2
+        return i + 1
+
+    def read_buffer_string(self, index):
+        if index == 0xffffffff:
+            return ""
+        # strlen = self.get_string_length(index)
+        out_string = ""
+        while True:
+            two_char = self.deref_pointer(index)
+            if two_char & 0xff00 == 0: break
+            out_string += chr((two_char & 0xff00) >> 8)
+            if two_char & 0xff == 0: break
+            out_string += chr(two_char & 0xff)
+            index += 1
+        return out_string
+
 
 def load_script(script: bytes):
     """
